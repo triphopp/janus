@@ -66,6 +66,14 @@ pricing:
   vega_bucket_cutoff: 60
   vega_beta: 0.7
 
+# Final chronological holdout. Enable with --oos-test-ratio or set enabled: true.
+oos:
+  enabled: false
+  test_ratio: 0.30
+  purge_bars: 0
+  embargo_bars: 1
+  output_format: parquet
+
 option_universe:
   min_dte_days: 1
   max_dte_days: 365              # BAW requires CRR review beyond its 1y recommended tenor

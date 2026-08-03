@@ -189,6 +189,48 @@ def test_run_accepts_pricing_model_policy_flags(tmp_path, capsys, monkeypatch):
     assert captured["cfg"]["tree_steps"] == 600
 
 
+def test_run_accepts_locked_oos_r_zero_and_baw_flags(tmp_path, capsys, monkeypatch):
+    data = _write_wti(tmp_path / "WTI.csv")
+    reg = tmp_path / "r.yaml"
+    _run(["import", "WTI", str(data)], reg)
+    capsys.readouterr()
+
+    captured = {}
+
+    def fake_run_pipeline(cfg, start, end, run_id):
+        captured.update({"cfg": cfg, "start": start, "end": end, "run_id": run_id})
+
+    import run_pipeline as rp
+
+    monkeypatch.setattr(rp, "run_pipeline", fake_run_pipeline)
+    rc = _run([
+        "run", "WTI", "--window", "2024Q4",
+        "--pricing-model", "black76_baw",
+        "--compute-greeks",
+        "--rf-rate", "0",
+        "--oos-test-ratio", "0.30",
+        "--oos-purge-bars", "0",
+        "--oos-embargo-bars", "1",
+        "--oos-format", "csv",
+    ], reg)
+
+    assert rc == 0
+    cfg = captured["cfg"]
+    assert cfg["pricing_model"] == "black76_baw"
+    assert cfg["compute_greeks"] is True
+    assert cfg["rf_rate"] == 0.0
+    assert cfg["rf_rate_source"] == "constant"
+    assert cfg["performance"]["rf_rate_source"] == "constant"
+    assert cfg["oos"] == {
+        "enabled": True,
+        "test_ratio": 0.30,
+        "purge_bars": 0,
+        "embargo_bars": 1,
+        "output_format": "csv",
+    }
+    assert cfg["runtime_overrides"]["oos.test_ratio"] == 0.30
+
+
 def test_run_advanced_override_syncs_pricing_model(tmp_path, capsys, monkeypatch):
     data = _write_wti(tmp_path / "WTI.csv")
     reg = tmp_path / "r.yaml"

@@ -21,6 +21,7 @@ in summary/manifest.
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -93,6 +94,19 @@ def _add_run_opts(p: argparse.ArgumentParser) -> None:
                    help="explicit displacement for shifted-Black models")
     p.add_argument("--tree-steps", type=int, default=None,
                    help="number of CRR reference-tree steps (default: 400)")
+    p.add_argument("--compute-greeks", action=argparse.BooleanOptionalAction, default=None,
+                   help="compute canonical option Greeks; OOS export always rebuilds them")
+    p.add_argument("--rf-rate", type=float, default=None,
+                   help="explicit continuously compounded ACT/365 rate; use 0 for r=0")
+    p.add_argument("--oos-test-ratio", type=float, default=None,
+                   help="enable a chronological locked OOS tail, e.g. 0.30")
+    p.add_argument("--oos-purge-bars", type=int, default=None,
+                   help="decision dates excluded before the OOS embargo")
+    p.add_argument("--oos-embargo-bars", type=int, default=None,
+                   help="decision dates excluded immediately before locked Test OOS")
+    p.add_argument("--oos-format", dest="oos_output_format", default=None,
+                   choices=["parquet", "csv"],
+                   help="primary Train/Test format (default: parquet)")
 
 
 # ── commands ──────────────────────────────────────────────────────────────────
@@ -179,6 +193,54 @@ def _build_plan_from_args(args, run_id):
         plan.cfg.setdefault("pricing", {})["tree_steps"] = steps
         plan.cfg["tree_steps"] = steps
         plan.cfg.setdefault("runtime_overrides", {})["tree_steps"] = steps
+    if getattr(args, "compute_greeks", None) is not None:
+        enabled = bool(args.compute_greeks)
+        plan.cfg.setdefault("pricing", {})["compute_greeks"] = enabled
+        plan.cfg["compute_greeks"] = enabled
+        plan.cfg.setdefault("runtime_overrides", {})["compute_greeks"] = enabled
+    if getattr(args, "rf_rate", None) is not None:
+        rate = float(args.rf_rate)
+        if not math.isfinite(rate):
+            raise plan_mod.PlanError("--rf-rate must be finite")
+        plan.cfg["rf_rate"] = rate
+        plan.cfg["rf_rate_source"] = "constant"
+        plan.cfg.setdefault("pricing", {})["rf_rate"] = rate
+        plan.cfg.setdefault("performance", {})["rf_rate_source"] = "constant"
+        plan.cfg.setdefault("runtime_overrides", {}).update({
+            "rf_rate": rate,
+            "rf_rate_source": "constant",
+        })
+
+    oos_values = (
+        getattr(args, "oos_test_ratio", None),
+        getattr(args, "oos_purge_bars", None),
+        getattr(args, "oos_embargo_bars", None),
+        getattr(args, "oos_output_format", None),
+    )
+    if any(value is not None for value in oos_values):
+        oos = plan.cfg.setdefault("oos", {})
+        runtime = plan.cfg.setdefault("runtime_overrides", {})
+        if args.oos_test_ratio is not None:
+            ratio = float(args.oos_test_ratio)
+            if not math.isfinite(ratio) or not 0.0 < ratio < 1.0:
+                raise plan_mod.PlanError("--oos-test-ratio must be strictly between 0 and 1")
+            oos["enabled"] = True
+            oos["test_ratio"] = ratio
+            runtime["oos.enabled"] = True
+            runtime["oos.test_ratio"] = ratio
+        for value, key in (
+            (args.oos_purge_bars, "purge_bars"),
+            (args.oos_embargo_bars, "embargo_bars"),
+        ):
+            if value is not None:
+                bars = int(value)
+                if bars < 0:
+                    raise plan_mod.PlanError(f"--oos-{key.replace('_', '-')} must be >= 0")
+                oos[key] = bars
+                runtime[f"oos.{key}"] = bars
+        if args.oos_output_format is not None:
+            oos["output_format"] = args.oos_output_format
+            runtime["oos.output_format"] = args.oos_output_format
     progress = getattr(args, "progress", "plain") or "plain"
     plan.cfg["progress_mode"] = progress
     plan.cfg.setdefault("runtime_overrides", {})["progress"] = progress

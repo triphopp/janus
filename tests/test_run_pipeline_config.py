@@ -1,12 +1,14 @@
 """Runtime config override tests for the CLI entry point."""
 
 import pytest
+import json
 
 from run_pipeline import apply_runtime_overrides
 from run_pipeline import _assert_validation_folds
 from run_pipeline import _cache_guard_status
 from run_pipeline import _enforce_cache_guard
 from run_pipeline import _price_adjustment_summary
+from run_pipeline import _write_artifact_index
 
 
 def test_ticker_override_reuses_equity_yaml_as_template():
@@ -50,6 +52,11 @@ def test_runtime_overrides_set_nested_and_flat_cli_controls():
         compare_models=["black76_european"],
         pricing_shift=50.0,
         tree_steps=600,
+        rf_rate=0.0,
+        oos_test_ratio=0.30,
+        oos_purge_bars=0,
+        oos_embargo_bars=1,
+        oos_output_format="csv",
         metrics_mode="diagnostic",
         min_dte=3,
         max_dte=90,
@@ -70,6 +77,16 @@ def test_runtime_overrides_set_nested_and_flat_cli_controls():
     assert out["compare_models"] == ["black76_european"]
     assert out["pricing_shift"] == 50.0
     assert out["tree_steps"] == 600
+    assert out["rf_rate"] == 0.0
+    assert out["rf_rate_source"] == "constant"
+    assert out["performance"]["rf_rate_source"] == "constant"
+    assert out["oos"] == {
+        "enabled": True,
+        "test_ratio": 0.30,
+        "purge_bars": 0,
+        "embargo_bars": 1,
+        "output_format": "csv",
+    }
     assert out["metrics_mode"] == "diagnostic"
     assert out["option_universe"]["min_dte_days"] == 3
     assert out["option_universe"]["max_dte_days"] == 90
@@ -152,3 +169,36 @@ def test_zero_validation_folds_fail_closed():
 
     with pytest.raises(ValueError, match="No validation folds"):
         _assert_validation_folds([], df, {"purge_bars": 10, "event_embargo_bars": 2})
+
+
+def test_artifact_index_points_training_and_locked_oos_consumers(tmp_path):
+    train = tmp_path / "exports" / "oos" / "train.csv"
+    test = tmp_path / "exports" / "oos" / "test_oos.csv"
+    manifest = tmp_path / "exports" / "oos" / "split_manifest.json"
+    train.parent.mkdir(parents=True)
+    train.write_text("trade_date\n2024-01-01\n", encoding="utf-8")
+    test.write_text("trade_date\n2024-01-02\n", encoding="utf-8")
+    manifest.write_text("{}", encoding="utf-8")
+    summary = {
+        "oos": {
+            "status": "ready",
+            "train": str(train),
+            "test_oos": str(test),
+            "split_manifest": str(manifest),
+            "format": "csv",
+            "train_rows": 1,
+            "test_oos_rows": 1,
+        },
+    }
+
+    path = _write_artifact_index(
+        tmp_path, summary, run_id="oos_index", symbol="WTI", cfg={"preset": "research"}
+    )
+    from pathlib import Path
+    index = json.loads(Path(path).read_text(encoding="utf-8"))
+
+    assert index["canonical_backtest_input"] == "oos_train"
+    assert index["locked_oos_input"] == "oos_test_locked"
+    assert {item["key"] for item in index["artifacts"]} >= {
+        "oos_train", "oos_test_locked"
+    }

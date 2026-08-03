@@ -117,6 +117,11 @@ def apply_runtime_overrides(
     greeks_backend: str | None = None,
     greeks_batch_size: int | None = None,
     greeks_dtype: str | None = None,
+    rf_rate: float | None = None,
+    oos_test_ratio: float | None = None,
+    oos_embargo_bars: int | None = None,
+    oos_purge_bars: int | None = None,
+    oos_output_format: str | None = None,
     metrics_mode: str | None = None,
     min_dte: int | None = None,
     max_dte: int | None = None,
@@ -183,6 +188,47 @@ def apply_runtime_overrides(
         out.setdefault("pricing", {})["greeks_dtype"] = greeks_dtype
         out["greeks_dtype"] = greeks_dtype
         runtime["greeks_dtype"] = greeks_dtype
+
+    if rf_rate is not None:
+        rate = float(rf_rate)
+        if not np.isfinite(rate):
+            raise ValueError("--rf-rate must be finite")
+        out["rf_rate"] = rate
+        out["rf_rate_source"] = "constant"
+        out.setdefault("pricing", {})["rf_rate"] = rate
+        out.setdefault("performance", {})["rf_rate_source"] = "constant"
+        runtime["rf_rate"] = rate
+        runtime["rf_rate_source"] = "constant"
+
+    oos = out.setdefault("oos", {}) if any(
+        value is not None for value in (
+            oos_test_ratio, oos_embargo_bars, oos_purge_bars, oos_output_format
+        )
+    ) else out.get("oos", {})
+    if oos_test_ratio is not None:
+        ratio = float(oos_test_ratio)
+        if not np.isfinite(ratio) or not 0.0 < ratio < 1.0:
+            raise ValueError("--oos-test-ratio must be strictly between 0 and 1")
+        oos["enabled"] = True
+        oos["test_ratio"] = ratio
+        runtime["oos.enabled"] = True
+        runtime["oos.test_ratio"] = ratio
+    for value, key in (
+        (oos_embargo_bars, "embargo_bars"),
+        (oos_purge_bars, "purge_bars"),
+    ):
+        if value is not None:
+            bars = int(value)
+            if bars < 0:
+                raise ValueError(f"--oos-{key.replace('_', '-')} must be >= 0")
+            oos[key] = bars
+            runtime[f"oos.{key}"] = bars
+    if oos_output_format is not None:
+        output_format = str(oos_output_format).lower()
+        if output_format not in {"parquet", "csv"}:
+            raise ValueError("--oos-format must be 'parquet' or 'csv'")
+        oos["output_format"] = output_format
+        runtime["oos.output_format"] = output_format
 
     if metrics_mode:
         out["metrics_mode"] = metrics_mode
@@ -664,14 +710,44 @@ def _write_artifact_index(run_dir: Path, summary: dict, *, run_id: str, symbol: 
             description="Canonical downstream-ready option-chain Greeks export",
         ))
 
+    oos = summary.get("oos") or {}
+    if oos.get("status") != "blocked" and oos.get("train") and oos.get("test_oos"):
+        artifacts.append(_artifact_record(
+            run_dir,
+            key="oos_train",
+            audience="model_training",
+            path=oos["train"],
+            fmt=oos.get("format", "parquet"),
+            rows=oos.get("train_rows"),
+            manifest_path=oos.get("split_manifest"),
+            description="Chronological Train development data; inner validation is allowed here",
+        ))
+        artifacts.append(_artifact_record(
+            run_dir,
+            key="oos_test_locked",
+            audience="final_evaluation",
+            path=oos["test_oos"],
+            fmt=oos.get("format", "parquet"),
+            rows=oos.get("test_oos_rows"),
+            manifest_path=oos.get("split_manifest"),
+            description="Locked final OOS test data; excluded from fitting, tuning, and CV",
+        ))
+
     index = {
         "run_id": run_id,
         "ticker": symbol,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "profile": cfg.get("preset", cfg.get("output_profile", "standard")),
         "canonical_backtest_input": (
-            "canonical_option_chain_greeks"
+            "oos_train"
+            if any(a["key"] == "oos_train" for a in artifacts)
+            else "canonical_option_chain_greeks"
             if any(a["key"] == "canonical_option_chain_greeks" for a in artifacts)
+            else None
+        ),
+        "locked_oos_input": (
+            "oos_test_locked"
+            if any(a["key"] == "oos_test_locked" for a in artifacts)
             else None
         ),
         "artifacts": artifacts,
@@ -1218,6 +1294,34 @@ def run_pipeline(cfg: dict, start: str, end: str, run_id: str = None):
                 pass
     stage_tracker.advance("CDC")
 
+    # ── Final locked OOS boundary ──
+    # Freeze the chronological tail before any walk-forward folds, tuning, or
+    # metrics. The full prepared frame is retained for row-level validation and
+    # the final Train/Test writer, while all research diagnostics below consume
+    # Train only.
+    from core import final_oos as final_oos_mod
+
+    oos_context = None
+    oos_full_df = None
+    analysis_rows = len(df)
+    if final_oos_mod.is_enabled(core_cfg):
+        oos_context = final_oos_mod.build_oos_context(df, core_cfg)
+        oos_full_df = df.copy()
+        analysis_date_col = core_cfg.get("date_col", "as_of_date")
+        df = final_oos_mod.training_frame(
+            oos_full_df,
+            oos_context,
+            date_col=analysis_date_col,
+        )
+        analysis_rows = len(df)
+        print(
+            "  Final OOS: locked chronological tail; "
+            f"Train={len(oos_context.plan.train_dates)} dates/{analysis_rows} prepared rows, "
+            f"Test={len(oos_context.plan.test_dates)} dates, "
+            f"purge={len(oos_context.plan.purge_dates)}, "
+            f"embargo={len(oos_context.plan.embargo_dates)}"
+        )
+
     # ── Auto-purge from lineage (P3, leakage L5) — OPT-IN ──
     # A feature's lookback IS its correct purge window. When enabled, derive purge_bars
     # from the lineage graph instead of the cfg 'max_dte' guess. Default off so fold
@@ -1421,6 +1525,11 @@ def run_pipeline(cfg: dict, start: str, end: str, run_id: str = None):
 
     # Audit: after stage 4
     snap_v4 = aud.snapshot(df, "metrics", cfg, run_id)
+
+    # Restore the complete prepared frame for quality/release gates and output.
+    # The locked Test tail has not participated in folds, tuning, or metrics.
+    if oos_full_df is not None:
+        df = oos_full_df
     price_adjustments = _price_adjustment_summary(df, cfg)
     split_adjustments = _split_adjustment_summary(df)
     _pa = price_adjustments
@@ -1520,6 +1629,7 @@ def run_pipeline(cfg: dict, start: str, end: str, run_id: str = None):
         "date_range": [start, end],
         "n_rows_raw": n_rows_ingested,
         "n_rows_prepared": len(df),
+        "n_rows_analysis_train": analysis_rows,
         "n_folds": len(folds),
         "n_folds_passed": int(passed_folds),
         "stability_score": stab_score,
@@ -1621,6 +1731,21 @@ def run_pipeline(cfg: dict, start: str, end: str, run_id: str = None):
             ):
                 summary["artifacts"][key] = export_result[key]
 
+        if oos_context is not None:
+            oos_result = final_oos_mod.write_oos_export(
+                oos_context,
+                core_cfg,
+                domain_run_readiness,
+                run_dir,
+            )
+            summary["oos"] = oos_result
+            if oos_result.get("status") != "blocked":
+                summary["artifacts"].update({
+                    "oos_train": oos_result["train"],
+                    "oos_test_locked": oos_result["test_oos"],
+                    "oos_split_manifest": oos_result["split_manifest"],
+                })
+
     # ── Run manifest: content-pinned reproducibility (P1, I6) ──
     n_trials_used = core_cfg.get("n_trials", cfg.get("n_trials", 40))
     run_manifest = manifest_mod.build_manifest(
@@ -1630,7 +1755,10 @@ def run_pipeline(cfg: dict, start: str, end: str, run_id: str = None):
         n_trials=n_trials_used,
         n_trials_source="config",
         knowledge_cutoff_fallback=end,
-        extra={"product_identity": product_identity_summary},
+        extra={
+            "product_identity": product_identity_summary,
+            "oos": summary.get("oos"),
+        },
     )
     manifest_path = manifest_mod.write_manifest(run_manifest)
     # also drop a copy beside the run's other artifacts
@@ -1758,6 +1886,10 @@ Example (WTI Q4 2024, near-term liquid options + Greeks):
                              "'auto': numpy unless CuPy available and n_rows >= greeks_cuda_min_rows. "
                              "'cuda': explicit GPU via CuPy (install cupy-cuda12x first). "
                              "Overrides pricing.greeks_backend in the instrument YAML.")
+    parser.add_argument("--rf-rate", type=float, default=None,
+                        help="Explicit continuously compounded ACT/365 risk-free rate. "
+                             "For example --rf-rate 0 stamps r=0 as an intentional "
+                             "constant and disables sourced-rate fallback for the run.")
 
     # ── Option universe filters ───────────────────────────────────────────────
     _uni = parser.add_argument_group(
@@ -1809,6 +1941,18 @@ Example (WTI Q4 2024, near-term liquid options + Greeks):
                              "its validation window, preventing label leakage across the boundary. "
                              "Overrides cv.event_embargo_bars in the instrument YAML.")
 
+    # ── Final locked OOS holdout ──────────────────────────────────────────────
+    parser.add_argument("--oos-test-ratio", type=float, default=None,
+                        help="Enable a chronological locked OOS tail with this test ratio "
+                             "(strictly between 0 and 1), e.g. 0.30.")
+    parser.add_argument("--oos-purge-bars", type=int, default=None,
+                        help="Decision dates excluded before the OOS embargo boundary.")
+    parser.add_argument("--oos-embargo-bars", type=int, default=None,
+                        help="Decision dates excluded immediately before locked Test OOS.")
+    parser.add_argument("--oos-format", dest="oos_output_format", default=None,
+                        choices=["parquet", "csv"],
+                        help="Primary Train/Test file format (default: parquet).")
+
     # ── Misc ──────────────────────────────────────────────────────────────────
     parser.add_argument("--metrics-mode", default=None,
                         choices=["auto", "diagnostic", "buy_and_hold", "strategy_required"],
@@ -1854,6 +1998,11 @@ Example (WTI Q4 2024, near-term liquid options + Greeks):
         pricing_shift=args.pricing_shift,
         tree_steps=args.tree_steps,
         greeks_backend=args.greeks_backend,
+        rf_rate=args.rf_rate,
+        oos_test_ratio=args.oos_test_ratio,
+        oos_embargo_bars=args.oos_embargo_bars,
+        oos_purge_bars=args.oos_purge_bars,
+        oos_output_format=args.oos_output_format,
         metrics_mode=args.metrics_mode,
         min_dte=args.min_dte,
         max_dte=args.max_dte,

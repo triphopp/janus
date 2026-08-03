@@ -10,6 +10,8 @@ document lifecycle.
 - `architecture/pipeline_execution.md` - detailed pipeline execution notes and
   Mermaid source.
 - `guides/greek_only_runner.md` - Greek-only CLI and output contract.
+- `guides/final_oos_export.md` - locked chronological Train/Test OOS contract,
+  CLI flags, leakage controls, and artifact-index routing.
 - `design/data_ops_architecture.md` - institutional data-ops target design.
 - `reference/product_identity/wti/README.md` - WTI product identity evidence
   for ICE `T` versus CME `LO`/`LC`.
