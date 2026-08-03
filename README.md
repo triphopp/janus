@@ -233,8 +233,14 @@ Supported model flags today:
 ```text
 black76
 black76_european
+black76_baw
+black76_shifted
+black76_shifted_baw
 bs
 bsm
+bsm_baw
+bachelier
+crr_binomial
 ```
 
 Supported backends:
@@ -296,6 +302,35 @@ Important consequences:
 - BAW is the fast American approximation and emits a review warning beyond one
   year; CRR is the slower reference engine.
 
+## Locked Train/Test OOS
+
+Final OOS is separate from inner walk-forward validation. Janus freezes the
+chronological tail before it builds folds or metrics, so `test_oos_locked` does
+not participate in fitting, tuning, CV, or research metrics.
+
+WTI example with ICE-native `T/T`, explicit `r=0`, and BAW numerical-bump
+Greeks:
+
+```bash
+python3 janus.py run WTI \
+  --from 2020-01-01 \
+  --to 2025-12-31 \
+  --preset export \
+  --pricing-model black76_baw \
+  --compute-greeks \
+  --rf-rate 0 \
+  --oos-test-ratio 0.30 \
+  --oos-purge-bars 0 \
+  --oos-embargo-bars 1 \
+  --oos-format parquet
+```
+
+The ratio is applied at decision-date grain, not by shuffling option rows. The
+split manifest records target/actual date and row ratios, excluded purge and
+embargo dates, rate/model/identity policy, integrity gates, and SHA-256 hashes.
+Use inner validation only inside `train`; open `test_oos` only for final frozen
+evaluation. See `docs/guides/final_oos_export.md`.
+
 ## Low-level Full Pipeline
 
 `janus.py` is the preferred facade. `run_pipeline.py` remains the low-level
@@ -331,6 +366,7 @@ Run-scoped outputs:
 ```text
 outputs/runs/<instrument>/<run_id>/
   summary.json
+  artifacts.json
   report/final_report.html
   report/summary_report.md
   tables/per_fold.csv
@@ -338,6 +374,9 @@ outputs/runs/<instrument>/<run_id>/
   tables/diversity.csv
   data/prepared.csv
   data/prepared.parquet
+  exports/oos/train.parquet
+  exports/oos/test_oos.parquet
+  exports/oos/split_manifest.json
 ```
 
 Cross-run artifacts:

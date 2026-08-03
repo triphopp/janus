@@ -303,6 +303,15 @@ COLUMN_SPEC: list[dict] = [
 ]
 
 EXPORT_COLUMNS = [c["name"] for c in COLUMN_SPEC]
+OOS_METADATA_COLUMNS = [
+    "available_at",
+    "label_end_time",
+    "exchange",
+    "underlying_root",
+    "option_root",
+    "equivalent_option_root_cme",
+    "risk_free_rate",
+]
 _REQUIRED_EXPORT_POLICY = (
     "product",
     "underlying_root",
@@ -565,7 +574,8 @@ def build_option_chain_greeks(df: pd.DataFrame, cfg: dict, readiness: Optional[d
         frame = pd.DataFrame(columns=EXPORT_COLUMNS)
         return {"frame": frame, "n_input_option_rows": n_option_rows,
                 "n_exported": 0, "n_excluded": n_option_rows, "pricing_model": model,
-                "root_provenance": {"root_source_policy": "none"}}
+                "root_provenance": {"root_source_policy": "none"},
+                "metadata_frame": pd.DataFrame(columns=OOS_METADATA_COLUMNS)}
 
     # Greeks: always recompute from the single source of truth so the export is
     # complete regardless of the run's compute_greeks flag.
@@ -608,6 +618,7 @@ def build_option_chain_greeks(df: pd.DataFrame, cfg: dict, readiness: Optional[d
             "n_excluded": n_option_rows,
             "pricing_model": model,
             "root_provenance": {"root_source_policy": "none"},
+            "metadata_frame": pd.DataFrame(columns=OOS_METADATA_COLUMNS),
         }
 
     delivery = pd.to_datetime(rows["delivery_month"])
@@ -621,6 +632,35 @@ def build_option_chain_greeks(df: pd.DataFrame, cfg: dict, readiness: Optional[d
     if dte.isna().all():
         dte = (expiry - trade_date).dt.days
     underlying_roots, option_roots, root_provenance = _root_series(rows, cfg, exp)
+
+    available_at = (
+        rows["available_at"]
+        if "available_at" in rows.columns
+        else pd.Series(pd.NaT, index=rows.index)
+    )
+    label_end_source = next(
+        (column for column in ("label_end_time", "label_end_date") if column in rows.columns),
+        None,
+    )
+    label_end_time = (
+        rows[label_end_source]
+        if label_end_source
+        else pd.Series(pd.NaT, index=rows.index)
+    )
+    equivalent_root = (
+        rows["equivalent_option_root_cme"]
+        if "equivalent_option_root_cme" in rows.columns
+        else pd.Series(exp.get("equivalent_option_root_cme"), index=rows.index)
+    )
+    metadata_frame = pd.DataFrame({
+        "available_at": available_at.to_numpy(),
+        "label_end_time": label_end_time.to_numpy(),
+        "exchange": str(exp["exchange"]),
+        "underlying_root": underlying_roots.to_numpy(),
+        "option_root": option_roots.to_numpy(),
+        "equivalent_option_root_cme": equivalent_root.to_numpy(),
+        "risk_free_rate": r.to_numpy(),
+    })
 
     out = {c: [] for c in EXPORT_COLUMNS}
     for i, (_, row) in enumerate(rows.iterrows()):
@@ -671,7 +711,8 @@ def build_option_chain_greeks(df: pd.DataFrame, cfg: dict, readiness: Optional[d
     frame = pd.DataFrame(out, columns=EXPORT_COLUMNS)
     return {"frame": frame, "n_input_option_rows": n_option_rows,
             "n_exported": int(len(frame)), "n_excluded": n_option_rows - int(len(frame)),
-            "pricing_model": model, "root_provenance": root_provenance}
+            "pricing_model": model, "root_provenance": root_provenance,
+            "metadata_frame": metadata_frame}
 
 
 def build_export_manifest(

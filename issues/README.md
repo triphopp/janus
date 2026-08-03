@@ -178,3 +178,19 @@ suite reported `953 passed, 8 skipped`.
 `strategy-metrics`
 
 - `completed/P0-critical/strategy-metrics/011-strategy-pnl-layer-required.md`
+
+### P1 High
+
+`backtest-readiness`
+
+- `completed/P1-high/backtest-readiness/036-final-locked-oos-train-test-export.md`
+
+`cli-simplification`
+
+- `completed/P1-high/cli-simplification/026-progressive-cli-and-data-source-registry.md`
+
+### P2 Medium
+
+`greeks-performance`
+
+- `completed/P2-medium/greeks-performance/021-greek-cuda-verification-and-benchmark.md`

@@ -14,6 +14,7 @@ Source issues:
 - `issues/P1-high/test-harness/016-end-to-end-fixture-run-and-golden-snapshots.md`
 - `issues/P1-high/storage-contracts/005-csv-bundle-storage-redesign.md`
 - `issues/P1-high/output-artifacts/028-run-output-artifact-simplification.md`
+- `issues/completed/P1-high/backtest-readiness/036-final-locked-oos-train-test-export.md`
 
 ## Summary
 
@@ -71,7 +72,7 @@ pricing_model_policy:
     european:
       default: black76_european
     american:
-      # Official target once implemented and validated.
+      # Implemented BAW approximation for American futures options.
       default: black76_baw
       # Diagnostic-only fallback; never automatic for official runs.
       temporary_fallback: black76_european
@@ -121,9 +122,9 @@ janus run WTI --pricing-model black76_european --allow-model-approximation
 janus run WTI --pricing-model black76_baw --compare-model black76_european
 ```
 
-The `black76_baw` command shape is the intended interface after that engine is
-implemented. Until then, WTI American-style contracts can only use
-`black76_european` as an explicitly labelled diagnostic approximation.
+`black76_baw` is implemented and uses numerical-bump Greeks from the BAW price
+engine. `black76_european` remains available only as an explicitly labelled
+diagnostic approximation for American WTI contracts.
 
 - Keep advanced override compatibility:
 
@@ -201,12 +202,32 @@ Backtest risk if skipped:
 - A downstream backtest can accidentally consume mixed-grain debug data instead
   of the clean option-chain export.
 
+### 6. Final locked OOS boundary
+
+Completed issue:
+
+- `completed/P1-high/backtest-readiness/036-final-locked-oos-train-test-export.md`
+
+Required before a final OOS claim:
+
+- Freeze a chronological Test tail before walk-forward folds and metrics.
+- Apply the split at decision-date grain with explicit purge/embargo exclusions.
+- Write separate Train and locked Test datasets plus a content-pinned manifest.
+- Route `canonical_backtest_input` to Train and `locked_oos_input` to Test in
+  `artifacts.json`.
+
+Backtest risk if skipped:
+
+- A walk-forward validation result can be described as final OOS even though no
+  untouched evaluation set exists.
+
 ## Diagnostic Backtest Policy
 
 Diagnostic backtests are allowed before every production engine exists, but
 they must be visibly labelled.
 
-WTI example while `black76_baw` is not implemented:
+WTI example when a user deliberately requests a European diagnostic
+approximation instead of the implemented BAW engine:
 
 ```text
 contract_exercise_style = american
@@ -258,6 +279,8 @@ These issues are useful but should not be started ahead of the sequence above:
 - [ ] A public-safe fixture proves the end-to-end path.
 - [ ] Downstream-ready backtest inputs are separated from debug/prepared data.
 - [ ] The run artifact index identifies the canonical downstream export.
+- [x] A final chronological OOS tail is locked before folds/metrics and exported
+      separately from Train with a split manifest.
 
 ## Evidence Required
 
